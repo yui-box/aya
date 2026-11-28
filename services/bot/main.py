@@ -1,4 +1,5 @@
 import os
+import re
 import logging
 import asyncio
 from pathlib import Path
@@ -6,7 +7,10 @@ from pathlib import Path
 import anthropic
 import discord
 
-from email_reader import fetch_unread
+from datetime import date, timedelta
+
+from email_reader import fetch_pending_yesterday, EmailMeta
+from email_summarizer import build_daily_markdown
 
 from llama_index.core import VectorStoreIndex, Settings, PromptTemplate
 from llama_index.embeddings.ollama import OllamaEmbedding
@@ -96,6 +100,9 @@ qdrant_client = None
 retriever = None
 _persona = None
 
+# Per-user email cache: {user_id: list[EmailMeta]}
+_email_cache: dict[int, list[EmailMeta]] = {}
+
 
 _CLOUD_CONTEXT_CHAR_LIMIT = 12_000  # ~3k tokens; leaves room for system + output
 
@@ -157,31 +164,117 @@ async def on_message(message: discord.Message):
     if message.author == client.user:
         return
 
-    if message.content.strip().startswith("!emails"):
+    if message.content.strip().startswith("!digest"):
         if not _can_use_email_command(message):
             await message.reply("You don't have permission to use this command.")
             return
         async with message.channel.typing():
             try:
-                emails = await asyncio.to_thread(fetch_unread, 10)
+                yesterday = date.today() - timedelta(days=1)
+                emails = await asyncio.to_thread(fetch_pending_yesterday)
+                path = await asyncio.to_thread(build_daily_markdown, emails, yesterday)
             except Exception:
-                log.exception("Failed to fetch emails")
-                await message.reply("Failed to fetch emails — check credentials and try again.")
+                log.exception("Failed to build digest")
+                await message.reply("Failed to build digest — check credentials and try again.")
                 return
-        if not emails:
-            await message.reply("No unread emails.")
+        _email_cache[message.author.id] = emails
+        if path:
+            await message.reply(f"✅ Digest created: `{path}`")
+        else:
+            await message.reply("📭 No pending emails from yesterday.")
+        return
+
+    draft_match = re.match(r"!draft reply to email (\d+)", message.content.strip())
+    if draft_match:
+        if not _can_use_email_command(message):
+            await message.reply("You don't have permission to use this command.")
             return
-        lines = ["**Unread emails:**"]
-        for i, e in enumerate(emails, 1):
-            lines.append(
-                f"**{i}.** {e['subject']}\n"
-                f"   From: {e['sender']}\n"
-                f"   Date: {e['date']}\n"
-                f"   _{e['snippet']}_"
+        cached = _email_cache.get(message.author.id)
+        if not cached:
+            await message.reply("No emails cached. Run `!digest` first.")
+            return
+        n = int(draft_match.group(1))
+        idx = n - 1
+        if idx < 0 or idx >= len(cached):
+            await message.reply(f"Email #{n} not found (only {len(cached)} cached).")
+            return
+        email = cached[idx]
+
+        sender_name = re.sub(r"\s*<[^>]+>", "", email.sender).strip() or email.sender
+        sender_email_match = re.search(r"<([^>]+)>", email.sender)
+        sender_email = sender_email_match.group(1) if sender_email_match else email.sender
+
+        draft_text = None
+        via = None
+
+        if os.environ.get("ANTHROPIC_API_KEY"):
+            claude_user_prompt = (
+                f"Draft a professional email reply to the following message.\n"
+                f"Your reply should match Andrea's typical tone and style.\n"
+                f"Keep the draft concise (100–200 words).\n"
+                f"Do NOT send this; it is a draft for review.\n\n"
+                f"From: {email.sender}\n"
+                f"Subject: {email.subject}\n"
+                f"Received: {email.date}\n"
+                f"Email:\n{email.snippet}\n\n"
+                f"Draft reply:"
             )
-        body = "\n\n".join(lines)
-        for chunk in range(0, len(body), DISCORD_MSG_LIMIT):
-            await message.reply(body[chunk : chunk + DISCORD_MSG_LIMIT])
+            try:
+                ac = anthropic.Anthropic()
+                msg = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        ac.messages.create,
+                        model="claude-sonnet-4-6",
+                        max_tokens=512,
+                        system=_persona,
+                        messages=[{"role": "user", "content": claude_user_prompt}],
+                    ),
+                    timeout=30,
+                )
+                draft_text = msg.content[0].text.strip() if msg.content else None
+                via = "Claude"
+            except Exception:
+                log.exception("Claude draft failed; falling back to Ollama")
+
+        if draft_text is None:
+            ollama_prompt = (
+                f"You are Andrea, a professional who works with technology and clients.\n"
+                f"Draft a brief, professional email reply to the message below.\n"
+                f"Your tone should be friendly but professional.\n"
+                f"Keep it to 100–150 words maximum.\n"
+                f"Do NOT say this is a draft or mention you cannot send it — that will be noted separately.\n\n"
+                f"From: {email.sender}\n"
+                f"Subject: {email.subject}\n"
+                f"Received: {email.date}\n"
+                f"Message:\n{email.snippet}\n\n"
+                f"Reply:"
+            )
+            try:
+                import httpx
+                ollama_resp = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        lambda: httpx.post(
+                            f"{OLLAMA_HOST}/api/generate",
+                            json={"model": LLM_MODEL, "prompt": ollama_prompt, "stream": False},
+                            timeout=60,
+                        ).json()
+                    ),
+                    timeout=70,
+                )
+                draft_text = (ollama_resp.get("response") or "").strip() or None
+                via = "Ollama"
+            except Exception:
+                log.exception("Ollama draft failed")
+
+        if draft_text is None:
+            await message.reply("Failed to draft reply — both Claude and Ollama unavailable. Try again in a moment.")
+            return
+
+        header = f"[DRAFT — NOT SENT] [via {via}]"
+        footer = f"─── Reply to: {sender_name} <{sender_email}> — {email.subject}"
+        response_text = f"{header}\n```\n{draft_text}\n```\n{footer}"
+        for i in range(0, len(response_text), DISCORD_MSG_LIMIT):
+            await message.reply(response_text[i : i + DISCORD_MSG_LIMIT])
         return
 
     if client.user not in message.mentions:

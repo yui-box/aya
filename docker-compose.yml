@@ -85,8 +85,11 @@ services:
       TOP_K: ${TOP_K:-5}
       GOOGLE_CREDENTIALS_PATH: ${GOOGLE_CREDENTIALS_PATH:-}
       DISCORD_EMAIL_ALLOWED_USER_IDS: ${DISCORD_EMAIL_ALLOWED_USER_IDS:-}
+      EMAIL_BLOCK_DOMAINS: ${EMAIL_BLOCK_DOMAINS:-}
+      VAULT_INBOX_PATH: /vault/inbox
     volumes:
       - ${VAULT_PATH}:/vault:ro
+      - ${VAULT_INBOX_PATH:-/tmp/aya-inbox}:/vault/inbox
       - ${GOOGLE_CREDENTIALS_DIR:-/dev/null}:/credentials
     restart: unless-stopped
 
