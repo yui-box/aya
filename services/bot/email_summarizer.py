@@ -11,6 +11,7 @@ from email_reader import EmailMeta
 
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://ollama:11434")
 LLM_MODEL = os.environ.get("LLM_MODEL", "qwen2.5:7b-instruct")
+OLLAMA_NUM_THREADS = int(os.environ.get("OLLAMA_NUM_THREADS") or 0) or None
 
 _SYSTEM_PROMPT = """\
 You are a professional executive assistant specialized in email triage.
@@ -60,6 +61,8 @@ def _call_ollama(sender: str, subject: str, received: str, snippet: str) -> dict
         "stream": False,
         "format": "json",
     }
+    if OLLAMA_NUM_THREADS:
+        payload["options"] = {"num_thread": OLLAMA_NUM_THREADS}
     resp = requests.post(f"{OLLAMA_HOST}/api/chat", json=payload, timeout=180)
     resp.raise_for_status()
     text = resp.json()["message"]["content"]

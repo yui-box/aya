@@ -22,6 +22,10 @@ docker compose restart indexer
 # Wipe vector store and reindex from scratch
 docker compose down && docker volume rm aya_qdrant_data && docker compose up -d
 
+# Local dev / tests (per service; Python 3.13 + uv 0.13.10, lockfile is the source of truth)
+cd services/bot && uv sync --locked && uv run pytest
+cd services/indexer && uv sync --locked && uv run pytest
+
 # Rebuild a single service after code changes
 docker compose up -d --build bot
 docker compose up -d --build indexer
@@ -37,7 +41,7 @@ Copy `.env.example` to `.env`. Required:
 Optional overrides with defaults:
 - `LLM_MODEL` (default: `qwen2.5:7b-instruct`) — use `qwen2.5:0.5b-instruct` on CPU-only hosts
 - `EMBED_MODEL` (default: `nomic-embed-text`)
-- `QDRANT_COLLECTION` (default: `vault`)
+- `QDRANT_COLLECTION` (default: `vault_v2`) — ordinary indexing is non-destructive (sync); the collection is only dropped when `ALLOW_DESTRUCTIVE_REINDEX=true`
 - `TOP_K` (default: `5`)
 
 ## Architecture
@@ -62,10 +66,15 @@ vault (.md files, read-only mount)
 
 ## Key constraints
 
-- **Reindex is always full** — `build_index()` rebuilds the entire collection on every change. For large vaults this is slow; incremental upsert (per-file) is a known improvement.
+- **Indexing is a non-destructive sync, but still re-embeds every file** — `build_index()` inserts the new chunks, then deletes the previous points; it never drops the collection unless `ALLOW_DESTRUCTIVE_REINDEX=true`. Per-file change tracking (embed only what changed) is a known improvement.
 - **Bot initializes `query_engine` synchronously** before connecting to Discord. If Qdrant is empty (models not yet pulled), queries return empty results silently — restart the bot after the indexer finishes.
 - **Mention parsing** uses raw `message.content` with stable numeric bot ID (`<@BOT_ID>` / `<@!BOT_ID>`), not display name — safe against nickname changes.
-- **Pinned to LlamaIndex 0.11.x** — the API changed significantly in 0.12+; do not upgrade without testing.
+- **Python 3.13 + uv** — each service is an independent uv project (`pyproject.toml`, `uv.lock`, `.python-version`); no `requirements.txt`. Docker builds use `uv sync --locked`. Change dependencies with `uv add` / `uv lock`, never by hand-editing the lock.
+- **Minimal LlamaIndex deps** — only `llama-index-core` + the ollama/qdrant integrations (not the `llama-index` metapackage, not `llama-index-readers-file`). Verified: identical chunk counts for markdown without readers-file.
+- **qdrant-client is pinned `>=1.18,<1.20`** to stay within one minor of the Qdrant server (1.18). Raise it only together with the server image.
+- **discord.py >= 2.5.0** — 2.4.0 imports `audioop`, removed in Python 3.13. PyNaCl is intentionally not installed (voice is unused; discord.py logs a harmless warning).
+- **Non-root containers** (uid 10001). Bind-mounted dirs the bot writes to (`/vault/inbox`, `/credentials`) must be writable by that uid on Linux hosts; Docker Desktop on macOS does not enforce this.
+- **No healthchecks on bot/indexer** by design: both are long-running processes with no endpoint, and `restart: unless-stopped` already handles crashes.
 
 ## gstack
 
