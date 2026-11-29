@@ -1,0 +1,29 @@
+[project]
+name = "aya-bot"
+version = "0.1.0"
+description = "AYA Discord bot: RAG over an Obsidian vault"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "anthropic",
+    "discord.py==2.5.0",
+    "llama-index-core",
+    "llama-index-embeddings-ollama",
+    "llama-index-llms-ollama",
+    "llama-index-vector-stores-qdrant",
+    "qdrant-client>=1.18,<1.20",
+    "requests",
+    "google-api-python-client",
+    "google-auth-oauthlib",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.uv]
+required-version = "==0.13.10"
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
