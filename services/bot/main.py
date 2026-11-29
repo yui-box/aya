@@ -28,8 +28,15 @@ OLLAMA_HOST = os.environ["OLLAMA_HOST"]
 QDRANT_HOST = os.environ["QDRANT_HOST"]
 LLM_MODEL = os.environ["LLM_MODEL"]
 EMBED_MODEL = os.environ["EMBED_MODEL"]
-COLLECTION = os.environ["QDRANT_COLLECTION"]
+COLLECTION = os.environ.get("QDRANT_COLLECTION", "vault_v2")
 TOP_K = int(os.environ.get("TOP_K", "5"))
+# Recent llama-index-llms-ollama versions default to the model's full context (32k for qwen2.5), which
+# is slow and memory-hungry on CPU. 3900 is what the previous version sent as num_ctx.
+LLM_CONTEXT_WINDOW = int(os.environ.get("LLM_CONTEXT_WINDOW", "3900"))
+# Optional cap on llama.cpp threads per Ollama request. Unset = let Ollama decide. On CPU-only
+# Docker Desktop hosts, using every vCPU can be dramatically slower (see README, "Ollama performance").
+OLLAMA_NUM_THREADS = int(os.environ.get("OLLAMA_NUM_THREADS") or 0) or None
+_OLLAMA_OPTIONS = {"num_thread": OLLAMA_NUM_THREADS} if OLLAMA_NUM_THREADS else None
 
 DISCORD_MSG_LIMIT = 2000
 
@@ -66,8 +73,16 @@ def build_query_engine():
     global retriever, _persona
     _persona = load_aya_context()
 
-    Settings.embed_model = OllamaEmbedding(model_name=EMBED_MODEL, base_url=OLLAMA_HOST)
-    Settings.llm = Ollama(model=LLM_MODEL, base_url=OLLAMA_HOST, request_timeout=120.0)
+    Settings.embed_model = OllamaEmbedding(
+        model_name=EMBED_MODEL, base_url=OLLAMA_HOST, ollama_additional_kwargs=_OLLAMA_OPTIONS
+    )
+    Settings.llm = Ollama(
+        model=LLM_MODEL,
+        base_url=OLLAMA_HOST,
+        request_timeout=120.0,
+        context_window=LLM_CONTEXT_WINDOW,
+        additional_kwargs=_OLLAMA_OPTIONS,
+    )
 
     client = QdrantClient(url=QDRANT_HOST)
     vector_store = QdrantVectorStore(client=client, collection_name=COLLECTION)
@@ -289,7 +304,7 @@ async def on_message(message: discord.Message):
     if not question:
         return
 
-    if qdrant_client.get_collection(COLLECTION).vectors_count == 0:
+    if qdrant_client.get_collection(COLLECTION).points_count == 0:
         await message.reply("Still indexing the vault — try again in a moment.")
         return
 
