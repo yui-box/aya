@@ -174,12 +174,37 @@ def _can_use_email_command(message: discord.Message) -> bool:
     return bool(_DISCORD_EMAIL_ALLOWED_USER_IDS) and message.author.id in _DISCORD_EMAIL_ALLOWED_USER_IDS
 
 
+def _bot_role_ids(message: discord.Message, bot_user) -> set[int]:
+    """IDs of the managed role Discord creates for the bot, if the message mentions it.
+
+    Discord's autocomplete lists both the bot user and its same-named managed role; users
+    often pick the role, which does not appear in message.mentions.
+    """
+    guild = getattr(message, "guild", None)
+    if guild is None:
+        return set()
+    own_roles = {r.id for r in guild.me.roles if getattr(r, "managed", False)}
+    return {r.id for r in message.role_mentions if r.id in own_roles}
+
+
+def _is_addressed_to_bot(message: discord.Message, bot_user) -> bool:
+    return bot_user in message.mentions or bool(_bot_role_ids(message, bot_user))
+
+
+def _strip_bot_mentions(message: discord.Message, bot_user) -> str:
+    text = message.content.replace(f"<@{bot_user.id}>", "").replace(f"<@!{bot_user.id}>", "")
+    for role_id in _bot_role_ids(message, bot_user):
+        text = text.replace(f"<@&{role_id}>", "")
+    return text.strip()
+
+
 @client.event
 async def on_message(message: discord.Message):
     if message.author == client.user:
         return
 
     if message.content.strip().startswith("!digest"):
+        log.info("!digest requested by user %s (authorized=%s)", message.author.id, _can_use_email_command(message))
         if not _can_use_email_command(message):
             await message.reply("You don't have permission to use this command.")
             return
@@ -201,6 +226,7 @@ async def on_message(message: discord.Message):
 
     draft_match = re.match(r"!draft reply to email (\d+)", message.content.strip())
     if draft_match:
+        log.info("!draft requested by user %s (authorized=%s)", message.author.id, _can_use_email_command(message))
         if not _can_use_email_command(message):
             await message.reply("You don't have permission to use this command.")
             return
@@ -292,16 +318,13 @@ async def on_message(message: discord.Message):
             await message.reply(response_text[i : i + DISCORD_MSG_LIMIT])
         return
 
-    if client.user not in message.mentions:
+    if not _is_addressed_to_bot(message, client.user):
         return
 
-    question = (
-        message.content
-        .replace(f"<@{client.user.id}>", "")
-        .replace(f"<@!{client.user.id}>", "")
-        .strip()
-    )
+    question = _strip_bot_mentions(message, client.user)
+    log.info("Addressed in %s by user %s (%d chars)", getattr(message.channel, "name", "DM"), message.author.id, len(question))
     if not question:
+        log.info("Ignoring empty question")
         return
 
     if qdrant_client.get_collection(COLLECTION).points_count == 0:
@@ -336,6 +359,7 @@ async def on_message(message: discord.Message):
 
     for i in range(0, len(answer), DISCORD_MSG_LIMIT):
         await message.reply(answer[i : i + DISCORD_MSG_LIMIT])
+    log.info("Replied (%d chars)", len(answer))
 
 
 def main():
